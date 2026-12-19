@@ -13,7 +13,7 @@ APP_DIR="/opt/vps-warp"
 SCRIPT_LANG="en"
 
 # Bump on every release. Used by `vps-warp update` for version comparison.
-SCRIPT_VERSION="5.7"
+SCRIPT_VERSION="5.8"
 
 # Persistent state dir — NOT wiped by the cleanup step. Holds installed version,
 # the wgcf working directory and the watchdog's backoff state.
@@ -63,6 +63,8 @@ WARP_MSS6=$((WARP_MTU - 60))
 # route points at makes the kernel drop the whole route. The watchdog takes a
 # dead interface out of the route by putting a marker into DRAIN_DIR.
 ROUTES_HELPER="${APP_DIR}/routes.sh"
+# Runs ROUTES_HELPER at boot, before the network: see where it is written.
+GUARD_UNIT="/etc/systemd/system/vps-warp-guard.service"
 DRAIN_DIR="/run/vps-warp"
 MP_SYSCTL_FILE="/etc/sysctl.d/99-vps-warp-multipath.conf"
 
@@ -591,9 +593,10 @@ function random_endpoint() {
 # keeps the old session, which the new Cloudflare machine does not know:
 # traffic then stalls for 5+ s until WireGuard re-handshakes on its own.
 #
-# Deliberately NOT `systemctl restart`: wg-quick's PostDown removes the fwmark
-# rule, so marked traffic would leave the box unencapsulated while the tunnel
-# is down, and several draws back to back trip systemd's start rate limit
+# Deliberately NOT `systemctl restart`: while the tunnel is down no connection
+# through WARP opens (since 5.8 they are refused; before, the last PreDown took
+# the fwmark rule away and marked traffic left the box unencapsulated), and
+# several draws back to back trip systemd's start rate limit
 # (5 starts / 10 s) and leave the unit failed — tunnel gone until a human
 # steps in. The peer swap keeps the interface and the rule in place.
 # The new endpoint goes into the config as well, so it survives a restart.
@@ -890,8 +893,10 @@ step "🛠️  $(t "opt")"
 # PreDown, not PostDown: by PostDown the interface is gone, and deleting an
 # interface that a multipath route points at makes the kernel drop the whole
 # route, the other accounts' share included. PreDown rebuilds the route without
-# this interface first. When the last interface goes down the helper removes
-# the fwmark rule, as PostDown did in earlier versions, and our nftables table.
+# this interface first. When the last interface goes down the helper puts an
+# unreachable route in the table and removes our nftables table; the fwmark
+# rules stay (until 5.7 it removed them, and marked traffic then left from the
+# server's own address).
 #
 # PreUp loads the nftables table (MSS clamp and client_id, see NFT_TABLE at the
 # top) from NFT_FILE before the interface exists, so the very first handshake
@@ -1030,9 +1035,10 @@ if [[ "$V6_STATUS" == "v6_kernel" ]]; then warn "$(t "$V6_STATUS")"; else done_ 
 # Cleanup of the previous install — deliberately only HERE, once the new
 # configs are ready. It used to run first, so any failure in between (wgcf
 # download, registration, `wgcf generate`) left the box with the tunnel down
-# and the watchdog deleted. While wg-quick is down the fwmark rule is gone, so
-# Xray's marked traffic leaves from the server's real IP; from here to step 7
-# that window is well under a second.
+# and the watchdog deleted. While wg-quick is down Xray's marked traffic is
+# refused (the fwmark rules stay and the table holds an unreachable route; until
+# 5.7 the rules went, and that traffic left from the server's real IP); from
+# here to step 7 that window is well under a second.
 step "🗑️  $(t "clean")"
 max_k=$(( ACCOUNTS > OLD_ACCOUNTS ? ACCOUNTS : OLD_ACCOUNTS ))
 for (( k = 1; k <= max_k; k++ )); do
@@ -1067,9 +1073,14 @@ chmod 700 "$APP_DIR" # Security: blocks local privilege escalation via the scrip
 
 cat >> "$ROUTES_HELPER" << 'RTEOF'
 # Point the default route of $TABLE at the WARP interfaces that are up and not
-# drained by the watchdog, and keep the fwmark rule while there is at least one
-# of them. `--without IFACE` leaves that interface out (it runs from PreDown).
-# When none is left, our nftables table goes too (each PreUp loads it again).
+# drained by the watchdog. `--without IFACE` leaves that interface out (it runs
+# from PreDown). The fwmark rules stay, in both families, for as long as
+# vps-warp is installed: a mark routes nothing by itself, so without its rule a
+# marked packet falls through to the main table and leaves from the server's
+# own address. When no tunnel is left, or IPv6 is off, the table holds an
+# unreachable route instead, and marked traffic is refused rather than sent
+# around the tunnel. When none is left, our nftables table goes too (each PreUp
+# loads it again).
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 without=""
 [[ "$1" == "--without" ]] && without="$2"
@@ -1094,14 +1105,17 @@ done
 [[ ${#live[@]} -eq 0 ]] && live=("${up[@]}")
 
 rule_present() { ip "$@" rule show 2>/dev/null | grep -q "fwmark 0x$(printf '%x' "$FWMARK") lookup ${TABLE}"; }
+# A kernel without IPv6 has no IPv6 route to leak through, and no rule to set.
+v6_kernel=0
+[[ -e /proc/net/if_inet6 ]] && v6_kernel=1
+rule_present -4 || ip rule add fwmark "$FWMARK" table "$TABLE"
+[[ $v6_kernel -eq 1 ]] && { rule_present -6 || ip -6 rule add fwmark "$FWMARK" table "$TABLE"; }
 
+# `replace` swaps a route for another with the same destination and metric, so
+# the unreachable one and the tunnel's take each other's place.
 if [[ ${#live[@]} -eq 0 ]]; then
-    ip route flush table "$TABLE" 2>/dev/null
-    while rule_present -4; do ip rule del fwmark "$FWMARK" table "$TABLE" 2>/dev/null || break; done
-    if [[ "$IPV6" == 1 ]]; then
-        ip -6 route flush table "$TABLE" 2>/dev/null
-        while rule_present -6; do ip -6 rule del fwmark "$FWMARK" table "$TABLE" 2>/dev/null || break; done
-    fi
+    ip route replace unreachable default table "$TABLE"
+    [[ $v6_kernel -eq 1 ]] && ip -6 route replace unreachable default table "$TABLE"
     nft delete table inet "$NFT_TABLE" 2>/dev/null
     exit 0
 fi
@@ -1113,7 +1127,6 @@ else
     for i in "${live[@]}"; do hops+=(nexthop dev "$i" weight 1); done
     ip route replace default table "$TABLE" "${hops[@]}"
 fi
-rule_present -4 || ip rule add fwmark "$FWMARK" table "$TABLE"
 
 # IPv6 goes through ONE account, the first live one, and names its source
 # address. Unlike the shared 172.16.0.2, every WARP device has its own IPv6
@@ -1124,11 +1137,43 @@ if [[ "$IPV6" == 1 ]]; then
     src=$(ip -6 -o addr show dev "${live[0]}" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
     ip -6 route replace default dev "${live[0]}" table "$TABLE" ${src:+src "$src"} 2>/dev/null \
         || ip -6 route replace default dev "${live[0]}" table "$TABLE"
-    rule_present -6 || ip -6 rule add fwmark "$FWMARK" table "$TABLE"
+elif [[ $v6_kernel -eq 1 ]]; then
+    # --no-ipv6: a connection to an IPv6 address is refused here. Without this
+    # it would leave from the server's own IPv6 — ForceIPv4 in Xray does not
+    # stop it, it acts on names, not on a destination that is an address. With
+    # sniffing "routeOnly": true on the inbound the destination stays the
+    # address the client sent, so every client that resolves names itself
+    # brings such connections; without routeOnly Xray puts the sniffed name in
+    # place of the address.
+    ip -6 route replace unreachable default table "$TABLE"
 fi
 exit 0
 RTEOF
 chmod 700 "$ROUTES_HELPER"
+
+# At boot the rules do not exist until the first interface runs the helper, and
+# meanwhile a marked packet would leave from the server's own address. This unit
+# runs the helper before the network and before docker: with no tunnel up yet it
+# sets the rules and the unreachable route, and Xray's traffic waits refused.
+cat > "$GUARD_UNIT" << EOF
+[Unit]
+Description=vps-warp: refuse Xray's marked traffic until a WARP tunnel is up
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target docker.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${ROUTES_HELPER}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 644 "$GUARD_UNIT"
+systemctl daemon-reload
+systemctl enable "$(basename "$GUARD_UNIT")" &>/dev/null
 
 # The nftables table every PreUp loads (validated before the cleanup step).
 printf '%s\n' "$NFT_TEXT" > "$NFT_FILE"
@@ -1265,8 +1310,8 @@ pick_endpoint() {
 
 # Put a new endpoint on the LIVE interface: drop and re-add the peer, which
 # resets the session so the next packet handshakes on the new tuple (~0.2 s),
-# and write it into the config. No systemctl restart — wg-quick's PostDown would
-# take the fwmark rule away meanwhile. The peer gets back the allowed IPs its
+# and write it into the config. No systemctl restart — the tunnel would be down
+# meanwhile. The peer gets back the allowed IPs its
 # config has: with IPv6 on that includes ::/0, and re-adding it with a bare
 # 0.0.0.0/0 cut the account's IPv6 until the next restart (5.1–5.2).
 swap_endpoint() {   # iface, config, endpoint
@@ -1619,6 +1664,7 @@ done_ "$(t "watchdog_ok")"
     printf 'STATES=(%s)\n'       "$(printf '%q ' "${STATES[@]}")"
     printf 'FWMARK=%q\n'         "$WARP_FWMARK"
     printf 'WTABLE=%q\n'         "$WARP_TABLE"
+    printf 'GUARD_UNIT=%q\n'     "$GUARD_UNIT"
     printf 'WMSS=%q\n'           "$WARP_MSS"
     printf 'WMSS6=%q\n'          "$WARP_MSS6"
     printf 'IPV6=%q\n'           "$USE_IPV6"
@@ -1735,6 +1781,8 @@ function show_status {
     # route currently spreads connections over.
     if ! ip rule show 2>/dev/null | grep -q "fwmark 0x$(printf '%x' "$FWMARK") lookup ${WTABLE}"; then
         c_rule="${C_RED}"; t_rule="MISSING (fwmark ${FWMARK} → table ${WTABLE})"
+    elif ip route show table "$WTABLE" 2>/dev/null | grep -q '^unreachable default'; then
+        c_rule="${C_YLW}"; t_rule="closed (no tunnel up: marked traffic is refused, not sent around WARP)"
     elif ! ip route show table "$WTABLE" 2>/dev/null | grep -q '^default'; then
         c_rule="${C_RED}"; t_rule="NO ROUTE in table ${WTABLE}"
     else
@@ -1743,8 +1791,14 @@ function show_status {
     fi
 
     # IPv6 through WARP: the same rule and table, one account at a time.
-    if [[ "$IPV6" != 1 ]]; then
-        c_v6="${C_GRY}"; t_v6="off (IPv4 only)"
+    if [[ ! -e /proc/net/if_inet6 ]]; then
+        c_v6="${C_GRY}"; t_v6="off (no IPv6 in the kernel)"
+    elif [[ "$IPV6" != 1 ]] && ip -6 route show table "$WTABLE" 2>/dev/null | grep -q '^unreachable default'; then
+        c_v6="${C_GRY}"; t_v6="off (IPv4 only; a connection to an IPv6 address is refused)"
+    elif [[ "$IPV6" != 1 ]]; then
+        c_v6="${C_RED}"; t_v6="off, and NO unreachable route in table ${WTABLE}: IPv6 leaves from the server's own address"
+    elif ip -6 route show table "$WTABLE" 2>/dev/null | grep -q '^unreachable default'; then
+        c_v6="${C_YLW}"; t_v6="closed (no tunnel up: refused)"
     elif ! ip -6 rule show 2>/dev/null | grep -q "fwmark 0x$(printf '%x' "$FWMARK") lookup ${WTABLE}"; then
         c_v6="${C_RED}"; t_v6="MISSING (fwmark ${FWMARK} → table ${WTABLE})"
     elif ! ip -6 route show table "$WTABLE" 2>/dev/null | grep -q '^default'; then
@@ -1881,12 +1935,14 @@ function release_ports {
 function uninstall_self {
     local i fam cmd mss chains
     echo -e "\n  ${C_YLW}⚠${C_RST} This removes the tunnel, watchdog, CLI, all VPS-WARP state and the packages the installer added."
+    echo -e "  ${C_YLW}⚠${C_RST} Take warp-out out of Xray first: once the fwmark rules are gone, its marked traffic leaves from the server's own address."
     read -r -p "  Type 'yes' to confirm: " reply
     [[ "$reply" == "yes" ]] || { echo -e "  ${C_GRY}Aborted.${C_RST}\n"; exit 0; }
 
     for i in "${IFACES[@]}"; do systemctl disable --now "wg-quick@${i}" &>/dev/null; done
     systemctl disable --now warp-watchdog.timer warp-watchdog.service &>/dev/null
-    rm -f /etc/systemd/system/warp-watchdog.service /etc/systemd/system/warp-watchdog.timer
+    systemctl disable "$(basename "$GUARD_UNIT")" &>/dev/null
+    rm -f /etc/systemd/system/warp-watchdog.service /etc/systemd/system/warp-watchdog.timer "$GUARD_UNIT"
     systemctl daemon-reload
 
     # Belt and braces: if an interface ever died without its hooks running, the
@@ -2002,7 +2058,7 @@ echo -e "  📌 ${C_BLD}fwmark for sockopt.mark:${C_RST} ${C_CYN}${WARP_FWMARK}$
 if [[ $USE_IPV6 -eq 1 ]]; then
     echo -e "  📌 ${C_BLD}IPv6:${C_RST} ${C_CYN}on${C_RST} ${C_GRY}(Xray domainStrategy \"ForceIPv4v6\" reaches IPv6-only sites too)${C_RST}"
 else
-    echo -e "  📌 ${C_BLD}IPv6:${C_RST} ${C_CYN}off${C_RST} ${C_GRY}(keep Xray domainStrategy \"ForceIPv4\", or IPv6 leaves outside WARP)${C_RST}"
+    echo -e "  📌 ${C_BLD}IPv6:${C_RST} ${C_CYN}off${C_RST} ${C_GRY}(a connection to an IPv6 address is refused; keep Xray domainStrategy \"ForceIPv4\" so names are not tried over IPv6)${C_RST}"
 fi
 if [[ $ACCOUNTS -gt 1 ]]; then
     echo -e "  📌 ${C_BLD}WARP accounts:${C_RST} ${C_CYN}${ACCOUNTS}${C_RST} ${C_GRY}(${IFACES[*]}; only sockopt.mark spreads over them)${C_RST}"
