@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ==============================================================================
-#  VPS-WARP PRO (Xray Edition) - Ultimate Production Installer
+#  VPS-WARP PRO (Xray Edition) - Ultimate Production Installer (v5.8)
 # ==============================================================================
 #
 #  Deliberately NOT using `set -euo pipefail`: the flow depends on many probes
@@ -12,7 +12,8 @@
 APP_DIR="/opt/vps-warp"
 SCRIPT_LANG="en"
 
-# Bump on every release. Used by `vps-warp update` for version comparison.
+# Bump on every release, together with the version in the header at the top of
+# this file. Used by `vps-warp update` for version comparison.
 SCRIPT_VERSION="5.8"
 
 # Persistent state dir — NOT wiped by the cleanup step. Holds installed version,
